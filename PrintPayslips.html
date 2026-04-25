@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bulk Payslip Printer</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: Arial, sans-serif; background: #f5f7fa; padding: 30px; }
+  .card { background: white; border-radius: 10px; padding: 30px; max-width: 700px; margin: 0 auto; box-shadow: 0 2px 12px rgba(0,0,0,0.1); }
+  h1 { color: #2d3a4a; font-size: 22px; margin-bottom: 20px; }
+  label { font-size: 13px; color: #555; display: block; margin-bottom: 5px; }
+  input[type=text] { width: 100%; padding: 10px 14px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; margin-bottom: 14px; }
+  .btn { padding: 10px 20px; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: bold; }
+  .btn-blue { background: #0078d4; color: white; }
+  .btn-blue:hover { background: #005a9e; }
+  .btn-green { background: #107c41; color: white; font-size: 15px; padding: 12px 28px; margin-top: 16px; }
+  .btn-green:hover { background: #0a5c30; }
+  .btn-sm { padding: 6px 14px; font-size: 12px; background: #e8e8e8; color: #333; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .toolbar { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px; }
+  .badge { background: #0078d4; color: white; border-radius: 12px; padding: 2px 10px; font-size: 12px; }
+  .file-list { border: 1px solid #e0e0e0; border-radius: 6px; overflow: hidden; max-height: 400px; overflow-y: auto; margin-bottom: 8px; }
+  .file-item { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #f0f0f0; font-size: 13px; }
+  .file-item:last-child { border-bottom: none; }
+  .file-item:hover { background: #f9f9f9; }
+  .file-item label { margin: 0; cursor: pointer; flex: 1; color: #333; }
+  .status { margin-top: 14px; padding: 10px 14px; border-radius: 6px; font-size: 13px; display: none; }
+  .info { background: #e8f0fe; color: #1a56db; }
+  .success { background: #e6f4ea; color: #137333; }
+  .error { background: #fce8e6; color: #c5221f; }
+  .progress { height: 6px; background: #e0e0e0; border-radius: 3px; margin-top: 10px; display: none; }
+  .progress-bar { height: 100%; background: #0078d4; border-radius: 3px; transition: width 0.3s; width: 0%; }
+  #fileSection { display: none; margin-top: 16px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🖨️ Bulk Payslip Printer</h1>
+
+  <label>Date Filter (mm-yyyy)</label>
+  <input type="text" id="dateInput" placeholder="e.g. 03-2026" maxlength="7">
+  <button class="btn btn-blue" onclick="findPayslips()" id="findBtn">🔍 Find Payslips</button>
+
+  <div id="fileSection">
+    <div class="toolbar">
+      <button class="btn-sm" onclick="selectAll()">☑ Select All</button>
+      <button class="btn-sm" onclick="deselectAll()">🔲 Deselect All</button>
+      <span id="selCount" class="badge">0 selected</span>
+    </div>
+    <div class="file-list" id="fileList"></div>
+    <button class="btn btn-green" onclick="mergeAndPrint()" id="printBtn">🖨️ Merge &amp; Print Selected</button>
+  </div>
+
+  <div id="statusBox" class="status"></div>
+  <div class="progress" id="progressWrap">
+    <div class="progress-bar" id="progressBar"></div>
+  </div>
+</div>
+
+<script>
+  // =============================================
+  // CONFIGURATION — update these if needed
+  // =============================================
+  const CREATOR_ACCOUNT = "nuizziplastics3";
+  const CREATOR_APP = "printingapp";
+  const CREATOR_FORM = "Print_Payslips";
+  const CREATOR_REPORT = "Print_Payslips_Report";
+  const API_BASE = "https://creator.zoho.com/api/v2/" + CREATOR_ACCOUNT + "/" + CREATOR_APP;
+  // =============================================
+
+  let fileData = [];
+
+  function setStatus(msg, type) {
+    const el = document.getElementById("statusBox");
+    el.className = "status " + type;
+    el.style.display = "block";
+    el.innerHTML = msg;
+  }
+
+  function setProgress(pct) {
+    document.getElementById("progressWrap").style.display = pct > 0 ? "block" : "none";
+    document.getElementById("progressBar").style.width = pct + "%";
+  }
+
+  function updateCount() {
+    const n = document.querySelectorAll("#fileList input:checked").length;
+    document.getElementById("selCount").textContent = n + " selected";
+  }
+
+  function selectAll() { document.querySelectorAll("#fileList input").forEach(c => c.checked = true); updateCount(); }
+  function deselectAll() { document.querySelectorAll("#fileList input").forEach(c => c.checked = false); updateCount(); }
+
+  async function findPayslips() {
+    const dateFilter = document.getElementById("dateInput").value.trim();
+    if (!dateFilter) { setStatus("Please enter a date.", "error"); return; }
+    if (!/^\d{2}-\d{4}$/.test(dateFilter)) { setStatus("Format must be mm-yyyy e.g. 03-2026", "error"); return; }
+
+    document.getElementById("findBtn").disabled = true;
+    document.getElementById("fileSection").style.display = "none";
+    setStatus("Creating request...", "info");
+    setProgress(10);
+
+    try {
+      // Step 1: Create Creator record to trigger Flow
+      const createResp = await fetch(API_BASE + "/form/" + CREATOR_FORM, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ data: { Date_Filter: dateFilter } })
+      });
+
+      const createData = await createResp.json();
+      console.log("Create response:", createData);
+
+      const recordId = createData.data?.ID || createData.ID;
+      if (!recordId) {
+        setStatus("Could not create record. Are you logged into Zoho Creator in this browser?", "error");
+        setProgress(0);
+        document.getElementById("findBtn").disabled = false;
+        return;
+      }
+
+      setStatus("Waiting for Flow to find payslips...", "info");
+      setProgress(30);
+
+      // Step 2: Poll until File_List is populated
+      let fileList = "";
+      let attempts = 0;
+      while (!fileList && attempts < 15) {
+        await new Promise(r => setTimeout(r, 3000));
+        const recordResp = await fetch(API_BASE + "/report/" + CREATOR_REPORT + "/" + recordId, {
+          credentials: "include"
+        });
+        const recordData = await recordResp.json();
+        console.log("Poll attempt " + attempts + ":", recordData);
+        fileList = recordData.data?.File_List || "";
+        attempts++;
+        setProgress(30 + (attempts * 4));
+      }
+
+      if (!fileList) {
+        setStatus("Timed out — Flow may still be running. Try again in a moment.", "error");
+        setProgress(0);
+        document.getElementById("findBtn").disabled = false;
+        return;
+      }
+
+      // Step 3: Parse and display
+      const parsed = JSON.parse(fileList);
+      fileData = parsed.files || [];
+      setProgress(0);
+
+      if (!fileData.length) {
+        setStatus("No payslips found matching <strong>" + dateFilter + "</strong>", "error");
+      } else {
+        document.getElementById("fileList").innerHTML = fileData.map((f, i) => `
+          <div class="file-item">
+            <span>📄</span>
+            <input type="checkbox" id="f${i}" checked onchange="updateCount()">
+            <label for="f${i}">${f.name}</label>
+          </div>`).join("");
+        document.getElementById("fileSection").style.display = "block";
+        updateCount();
+        setStatus("Found <strong>" + fileData.length + "</strong> payslip(s) for <strong>" + dateFilter + "</strong>", "success");
+      }
+
+    } catch(e) {
+      setStatus("Error: " + e.message, "error");
+      console.error(e);
+      setProgress(0);
+    }
+    document.getElementById("findBtn").disabled = false;
+  }
+
+  async function mergeAndPrint() {
+    const checked = [...document.querySelectorAll("#fileList input:checked")];
+    const selected = checked.map(c => fileData[parseInt(c.id.replace("f", ""))]);
+    if (!selected.length) { setStatus("Please select at least one payslip.", "error"); return; }
+
+    document.getElementById("printBtn").disabled = true;
+    setProgress(5);
+
+    try {
+      const { PDFDocument } = PDFLib;
+      const mergedPdf = await PDFDocument.create();
+
+      for (let i = 0; i < selected.length; i++) {
+        setStatus("Fetching PDF " + (i + 1) + " of " + selected.length + "...", "info");
+        setProgress(5 + Math.round((i / selected.length) * 80));
+        const pdfBytes = await fetch(selected[i].download_url).then(r => r.arrayBuffer());
+        const srcDoc = await PDFDocument.load(pdfBytes);
+        const pages = await mergedPdf.copyPages(srcDoc, srcDoc.getPageIndices());
+        pages.forEach(p => mergedPdf.addPage(p));
+      }
+
+      setStatus("Generating merged PDF...", "info");
+      setProgress(95);
+      const mergedBytes = await mergedPdf.save();
+      const blob = new Blob([mergedBytes], { type: "application/pdf" });
+      const blobUrl = URL.createObjectURL(blob);
+      setProgress(100);
+      setStatus("✅ " + selected.length + " payslip(s) merged! Opening print dialog...", "success");
+
+      const win = window.open(blobUrl, "_blank");
+      if (win) {
+        win.addEventListener("load", () => { win.focus(); win.print(); });
+      } else {
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = "Payslips_" + document.getElementById("dateInput").value + ".pdf";
+        a.click();
+        setStatus("✅ Merged PDF downloaded — open it to print.", "success");
+      }
+    } catch(e) {
+      setStatus("Error: " + e.message, "error");
+      console.error(e);
+    }
+    document.getElementById("printBtn").disabled = false;
+    setProgress(0);
+  }
+</script>
+</body>
+</html>
